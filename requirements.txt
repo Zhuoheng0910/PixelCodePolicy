@@ -7,3 +7,5 @@ Pillow
 scikit-image  # used only by the adapted letter-drawing program
 # Reading demonstrations with pixel_policy.demonstrations (Zarr recordings)
 zarr<3
+# Converting RWR HDF5 recordings with scripts/convert_h5_to_zarr.py
+h5py

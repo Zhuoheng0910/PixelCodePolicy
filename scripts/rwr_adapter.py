@@ -10,13 +10,16 @@ and publishes what it returns.
         "qpos_arm": pose,            # (7,)  [x, y, z, qx, qy, qz, qw], as on the pose topic
         "qpos_hand": joints,         # (17,) radians
         "images": {"head": front_rgb, "wrist_1": wrist_rgb},   # raw uint8 HWC RGB frames
+        "depth": {"head": front_depth},  # raw uint16 HW depth (mm), only for cameras in manifest "observation_depth"
     })
     out["actions_arm"]   # (1, 7)  absolute pose [x, y, z, qx, qy, qz, qw], or None
     out["actions_hand"]  # (1, 17) joint targets in radians, or None
     out["terminal"]      # True once the policy reports the episode finished
 
 Images must have the same size and orientation as the frames in the recordings;
-they go through the same preprocessing as the demonstrations (rwr_common).
+they go through the same preprocessing as the demonstrations (rwr_common). The same
+holds for depth frames (/oakd_front_view/depth: OAK-D, aligned to color; /oakd_wrist_view/depth:
+Orbbec, not aligned to color; meta["depth"]["aligned_to_color"]).
 """
 from __future__ import annotations
 
@@ -44,6 +47,13 @@ class PixelPolicyAdapter:
         unknown = [name for name in self.declared if name not in self.cameras]
         if unknown:
             raise ValueError(f"Policy declares cameras {unknown} that the recording does not have")
+        self.depth_declared = list(self.manifest.get("observation_depth") or [])
+        depth_meta = self.meta.get("depth") or {}
+        recorded_depth = [name[:-len("_depth")] for name in depth_meta.get("arrays", [])]
+        unknown = [name for name in self.depth_declared if name not in recorded_depth]
+        if unknown:
+            raise ValueError(f"Policy declares depth for {unknown}; the recording has depth for {recorded_depth}")
+        self.depth_shapes = depth_meta.get("source_shape", {})
         self.reference_quat = np.asarray(self.meta["quaternion_reference_wxyz"], dtype=np.float64)
         if "execution_prefix" in self.manifest:
             self.prefix = int(self.manifest["execution_prefix"])
@@ -131,8 +141,19 @@ class PixelPolicyAdapter:
                                      f"the demonstrations were recorded at {tuple(expected)}")
             views = {name: rc.preprocess_image(images[name], self.cameras[name]) for name in self.declared}
             head = views["head"] if "head" in views else rc.preprocess_image(images["head"], self.cameras["head"])
+            depth = {}
+            for name in self.depth_declared:
+                frame = (obs.get("depth") or {}).get(name)
+                if frame is None:
+                    raise ValueError(f"Depth for camera {name} is missing; the policy declares observation_depth")
+                expected = self.depth_shapes.get(name)
+                if expected and list(np.shape(frame)[:2]) != list(expected):
+                    raise ValueError(f"Depth {name} delivers {np.shape(frame)[:2]} frames, "
+                                     f"the demonstrations were recorded at {tuple(expected)}")
+                depth[name] = rc.preprocess_depth(frame, self.cameras[name], self.cameras[name]["source_shape"])
             observation = rt.make_observation(self.manifest, head, state, views=views, first=self._first,
-                                              action_index=self._issued, timestamp=self._issued / rc.CONTROL_HZ)
+                                              action_index=self._issued, timestamp=self._issued / rc.CONTROL_HZ,
+                                              depth=depth)
             chunk = rt.check_actions(self.policy.predict(observation, horizon=HORIZON), HORIZON)
             self._first = False
             debug = rt.debug_state(self.policy)

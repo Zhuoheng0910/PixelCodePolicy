@@ -1,6 +1,7 @@
 """Generic aligned Zarr reader. Only the supplied dataset is opened.
 
-RGB streams use lazy HWC episode views. Sequential individual frame reads cache
+RGB streams use lazy HWC episode views. Optional depth streams (data/<camera>_depth,
+uint16 millimetres, 0 = no reading) use lazy [T,H,W] views in Episode.depth_views. Sequential individual frame reads cache
 up to two source chunks per view. For bulk feature extraction, use np.asarray
 on an episode or a contiguous episode slice to batch decompression efficiently.
 """
@@ -79,6 +80,21 @@ class RGBFrames:
         return values.copy() if copy else values
 
 
+class DepthFrames(RGBFrames):
+    """Read-only, lazy [T,H,W] uint16 view of one aligned depth episode (millimetres, 0 = no reading)."""
+    def __init__(self, array, start, stop, cache=None):
+        if len(array.shape) != 3:
+            raise ValueError("Depth arrays must be [T, H, W]")
+        self._array = array
+        self._start = int(start)
+        self._stop = int(stop)
+        self._chw = False
+        self.shape = (self._stop - self._start, int(array.shape[1]), int(array.shape[2]))
+        self.dtype = np.dtype(np.uint16)
+        self.ndim = 3
+        self._cache = OrderedDict() if cache is None else cache
+
+
 @dataclass
 class Episode:
     index: int
@@ -88,6 +104,7 @@ class Episode:
     rgb_views: Optional[dict] = None
     episode_id: Optional[str] = None
     action_provenance: str = "stored_target"
+    depth_views: Optional[dict] = None  # camera name -> DepthFrames, when the recording has depth
 
     @property
     def id(self):
@@ -126,15 +143,23 @@ def iter_episodes(demonstrations):
     for alias, camera in cameras.items():
         if camera.shape[0] != int(ends[-1]) or np.dtype(camera.dtype) != np.dtype(np.uint8):
             raise ValueError(f"Invalid camera alignment or dtype for {alias}")
+    depths = {alias: group[f"data/{alias}_depth"] for alias in aliases if f"data/{alias}_depth" in group}
+    for alias, depth in depths.items():
+        if (len(depth.shape) != 3 or depth.shape[0] != int(ends[-1])
+                or np.dtype(depth.dtype) != np.dtype(np.uint16)):
+            raise ValueError(f"Invalid depth alignment or dtype for {alias}")
     caches = {alias: OrderedDict() for alias in cameras}
+    depth_caches = {alias: OrderedDict() for alias in depths}
     start = 0
     for index, end in enumerate(ends):
         stop = int(end)
         views = {alias: RGBFrames(camera, start, stop, caches[alias]) for alias, camera in cameras.items()}
+        depth_views = {alias: DepthFrames(depth, start, stop, depth_caches[alias]) for alias, depth in depths.items()}
         yield Episode(index=index, episode_id=ids[index] if ids else str(index),
                       rgb=views["head"], actions=actions[start:stop],
                       states=states[start:stop], rgb_views=views,
-                      action_provenance="stored_target")
+                      action_provenance="stored_target",
+                      depth_views=depth_views or None)
         start = stop
 
 

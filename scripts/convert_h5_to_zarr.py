@@ -25,7 +25,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import rwr_common as rc  # noqa: E402
 
 SIDE = "right"
-HAND_FIT_TOLERANCE_RAD = 0.06  # worst accepted |actions_hand - affine(grasp)| per finger joint
+HAND_FIT_TOLERANCE_RAD = 0.06  # accepted |actions_hand - affine(grasp)| at HAND_FIT_PERCENTILE, finger joints
+HAND_FIT_PERCENTILE = 99.9  # the hand lags the grasp scalar for a frame or two while it snaps open/closed
+HAND_FIT_MAX_RAD = 0.15  # no single frame may be further off than this
 
 
 def text(value):
@@ -60,7 +62,8 @@ def read_low_dim(handle):
         raise ValueError("Arm poses must have 7 values")
     if data["qpos_hand"].shape[1] != rc.HAND_JOINTS or data["actions_hand"].shape[1] != rc.HAND_JOINTS:
         raise ValueError("Hand vectors must have 17 values")
-    if data["actions_grasp"].min() < -1e-6 or data["actions_grasp"].max() > 1 + 1e-6:
+    # The recorded float32 scalar overshoots 1 by about 1e-5; it is clipped to [0, 1] when packed.
+    if data["actions_grasp"].min() < -1e-3 or data["actions_grasp"].max() > 1 + 1e-3:
         raise ValueError("actions_grasp leaves [0, 1]")
     return data
 
@@ -74,13 +77,17 @@ def fit_hand_map(episodes):
     design = np.c_[grasp, np.ones_like(grasp)]
     coefficients, *_ = np.linalg.lstsq(design, hand, rcond=None)
     slope, intercept = coefficients[0].copy(), coefficients[1].copy()
-    residual = np.abs(design @ coefficients - hand).max(axis=0)
+    errors = np.abs(design @ coefficients - hand)
+    residual = errors.max(axis=0)
     slope[rc.WRIST_JOINT] = intercept[rc.WRIST_JOINT] = 0.0
     fingers = np.arange(rc.HAND_JOINTS) != rc.WRIST_JOINT
-    worst = float(residual[fingers].max())
-    if worst > HAND_FIT_TOLERANCE_RAD:
+    per_frame = errors[:, fingers].max(axis=1)
+    typical = float(np.percentile(per_frame, HAND_FIT_PERCENTILE))
+    worst = float(per_frame.max())
+    if typical > HAND_FIT_TOLERANCE_RAD or worst > HAND_FIT_MAX_RAD:
         raise ValueError(
-            f"actions_hand is not an affine function of actions_grasp (worst residual {worst:.3f} rad). "
+            f"actions_hand is not an affine function of actions_grasp (residual {typical:.3f} rad at the "
+            f"{HAND_FIT_PERCENTILE}th percentile, worst {worst:.3f} rad). "
             "Were all episodes recorded in the same grasp mode with the same hand poses?")
     return rc.HandMap(slope, intercept), residual
 
@@ -115,6 +122,8 @@ def main():
                 continue
             episode = read_low_dim(handle)
             episode["path"] = path
+            episode["has_depth"] = all(f"observations/images/{spec['source']}/depth" in handle
+                                       for spec in rc.DEFAULT_CAMERAS.values())
             kept.append(episode)
     for name, reason in skipped:
         print(f"skipped {name}: {reason}")
@@ -136,6 +145,17 @@ def main():
                                   compressor=compressor)
         for name in rc.DEFAULT_CAMERAS
     }
+    # Depth (uint16 mm, 0 = invalid) is written only when every kept episode has it for every camera.
+    with_depth = all(e["has_depth"] for e in kept)
+    if not with_depth and any(e["has_depth"] for e in kept):
+        print("note: only some episodes have depth; writing color only")
+    depths = {
+        name: data.create_dataset(f"{name}_depth", shape=(total, rc.IMAGE_HEIGHT, rc.IMAGE_WIDTH),
+                                  chunks=(32, rc.IMAGE_HEIGHT, rc.IMAGE_WIDTH), dtype=np.uint16,
+                                  compressor=compressor)
+        for name in rc.DEFAULT_CAMERAS
+    } if with_depth else {}
+    depth_shapes = {}
     states, actions, ends = [], [], []
     source_shapes = {}
     cursor = 0
@@ -162,6 +182,16 @@ def main():
                     block = source[start:start + 32]
                     cameras[name][cursor + start:cursor + start + len(block)] = np.stack(
                         [rc.preprocess_image(frame, spec) for frame in block])
+                if name in depths:
+                    source = handle[f"observations/images/{spec['source']}/depth"]
+                    if source.shape[0] != length:
+                        raise ValueError(f"{episode['path'].name}: depth {spec['source']} is misaligned")
+                    if depth_shapes.setdefault(name, list(source.shape[1:3])) != list(source.shape[1:3]):
+                        raise ValueError(f"{episode['path'].name}: depth {spec['source']} changed resolution")
+                    for start in range(0, length, 32):
+                        block = source[start:start + 32]
+                        depths[name][cursor + start:cursor + start + len(block)] = np.stack(
+                            [rc.preprocess_depth(frame, spec, source_shapes[name]) for frame in block])
         cursor += length
         ends.append(cursor)
         print(f"converted {episode['path'].name}: {length} frames")
@@ -187,6 +217,13 @@ def main():
         "initial_state": np.median([states[a] for a in starts], axis=0).tolist(),
         "initial_action": np.median([actions[a] for a in starts], axis=0).tolist(),
         "image_size": [rc.IMAGE_WIDTH, rc.IMAGE_HEIGHT],
+        "depth": {"arrays": [f"{name}_depth" for name in depths], "dtype": "uint16", "unit": "mm",
+                  "invalid_value": 0, "source_shape": depth_shapes,
+                  "aligned_to_color": {name: bool(rc.DEFAULT_CAMERAS[name].get("depth_aligned", False))
+                                       for name in depths},
+                  "note": "same crop (scaled) and rotation as the color view, nearest-neighbour resize; "
+                          "pixel-aligned with the color view only where aligned_to_color is true"}
+                 if depths else None,
         "hand_map": hand_map.to_json(),
         "hand_fit_max_residual_rad": residual.tolist(),
         "quaternion_reference_wxyz": reference.tolist(),

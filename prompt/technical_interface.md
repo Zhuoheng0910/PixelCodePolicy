@@ -36,6 +36,15 @@ vector. The optional initial_state is a first-decision
 bootstrap field aligned with the initial observation.
 Other backends may expose named RGB camera views when those
 views are present in both the demonstration and runtime data.
+
+Some recordings also store depth for a camera view. The reader
+then provides Episode.depth_views: camera name -> uint16 [T,H,W]
+depth in millimetres, prepared like the RGB view of that name;
+0 marks pixels without a reading. At runtime a policy receives
+Observation.depth_views for the camera names it lists under
+"observation_depth" in its manifest (omit it to use no depth).
+Whether a depth view is pixel-aligned with its RGB view is a
+property of the platform; check it before relying on it.
 The generic interface also supports historical first-frame
 and bootstrap-only compatibility modes.
 

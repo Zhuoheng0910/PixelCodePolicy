@@ -13,6 +13,10 @@ class Observation:
     robot_state_mode: str = "current"
     timestamp: Optional[float] = None
     action_index: Optional[int] = None
+    # Optional depth per camera view: uint16 [H, W] millimetres, prepared like the RGB view
+    # of the same name; 0 marks pixels without a depth reading. Whether it is pixel-aligned
+    # with that RGB view depends on the camera (see the platform notes).
+    depth_views: Optional[Mapping[str, np.ndarray]] = None
 
     def __getitem__(self, name):
         if name not in self.__dataclass_fields__:

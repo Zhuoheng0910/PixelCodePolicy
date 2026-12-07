@@ -42,9 +42,12 @@ GRASP_SLOT = 15
 #   rot90 = number of counter-clockwise quarter turns applied after the crop
 # The front camera is stored upright in portrait (960x540). Dropping the top 240
 # rows (ceiling) leaves 720x540, which turned on its side is exactly 4:3.
+#   depth_aligned = whether the recorded depth of this camera is registered to its color image. The front
+#   OAK-D publishes depth aligned to color; the wrist camera is an Orbbec Gemini 305 (published as
+#   oakd_wrist_view) whose depth comes from its own sensor and field of view, NOT aligned to color.
 DEFAULT_CAMERAS = {
-    "head": {"source": "oakd_front_view", "crop": [240, 960, 0, 540], "rot90": 1},
-    "wrist_1": {"source": "oakd_wrist_view", "crop": None, "rot90": 0},
+    "head": {"source": "oakd_front_view", "crop": [240, 960, 0, 540], "rot90": 1, "depth_aligned": True},
+    "wrist_1": {"source": "oakd_wrist_view", "crop": None, "rot90": 0, "depth_aligned": False},
 }
 
 
@@ -64,6 +67,31 @@ def preprocess_image(image, spec):
         image = np.rot90(image, turns)
     image = cv2.resize(np.ascontiguousarray(image), (IMAGE_WIDTH, IMAGE_HEIGHT), interpolation=cv2.INTER_AREA)
     return np.ascontiguousarray(image)
+
+
+def preprocess_depth(depth, spec, color_shape):
+    """uint16 HW depth (mm, 0 = invalid) -> 240x320 view with the same crop / rotation as preprocess_image.
+
+    The color crop is scaled by depth/color size. For a camera with depth_aligned (OAK-D) the result is
+    pixel-aligned with the color view; otherwise (Orbbec wrist) it only shares the orientation and framing
+    convention. Nearest-neighbour resizing keeps invalid pixels from mixing with valid ones.
+    """
+    depth = np.asarray(depth)
+    if depth.dtype != np.uint16 or depth.ndim != 2:
+        raise ValueError("Expected a uint16 HW depth image")
+    crop = spec.get("crop")
+    if crop is not None:
+        sy, sx = depth.shape[0] / color_shape[0], depth.shape[1] / color_shape[1]
+        top, bottom = round(crop[0] * sy), round(crop[1] * sy)
+        left, right = round(crop[2] * sx), round(crop[3] * sx)
+        if not (0 <= top < bottom <= depth.shape[0] and 0 <= left < right <= depth.shape[1]):
+            raise ValueError(f"Scaled crop {crop} does not fit a depth image of shape {depth.shape}")
+        depth = depth[top:bottom, left:right]
+    turns = int(spec.get("rot90", 0)) % 4
+    if turns:
+        depth = np.rot90(depth, turns)
+    depth = cv2.resize(np.ascontiguousarray(depth), (IMAGE_WIDTH, IMAGE_HEIGHT), interpolation=cv2.INTER_NEAREST)
+    return np.ascontiguousarray(depth)
 
 
 def xyzw_pose_to_wxyz(pose):

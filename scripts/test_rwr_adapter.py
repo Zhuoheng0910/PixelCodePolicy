@@ -41,6 +41,8 @@ class Replay:
         self.states = np.asarray(group["data/state"][:stop], dtype=np.float32)
         self.head = np.asarray(group["data/head_camera"][:stop])
         self.wrist = np.asarray(group["data/wrist_1_camera"][:stop])
+        self.depth = {name: np.asarray(group[f"data/{name}_depth"][:stop])
+                      for name in config.get("depth", [])}
         self.reset()
 
     def reset(self):
@@ -58,6 +60,9 @@ class Replay:
                 self.mismatches.append(("head", index))
             if not np.array_equal(observation.rgb_views["wrist_1"], self.wrist[index]):
                 self.mismatches.append(("wrist_1", index))
+            for name, depth in self.depth.items():
+                if not np.array_equal((observation.depth_views or {}).get(name), depth[index]):
+                    self.mismatches.append((name + "_depth", index))
             if not np.allclose(observation.robot_state, self.states[index], atol=1e-5):
                 self.mismatches.append(("state", index))
         rows = np.clip(np.arange(index, index + horizon), 0, len(self.actions) - 1)
@@ -82,17 +87,20 @@ def main():
     parser.add_argument("--meta", type=Path, required=True)
     parser.add_argument("--prefix", type=int, default=1,
                         help="actions executed per decision; 1 checks every observation")
+    parser.add_argument("--depth", action="store_true",
+                        help="also declare observation_depth for head and wrist_1 and check the depth views")
     args = parser.parse_args()
+    depth_cameras = ["head", "wrist_1"] if args.depth else []
 
     with tempfile.TemporaryDirectory() as folder:
         bundle = Path(folder)
         (bundle / "policy.py").write_text(REPLAY_POLICY)
-        (bundle / "replay.json").write_text(json.dumps({"zarr": str(args.zarr.resolve())}))
+        (bundle / "replay.json").write_text(json.dumps({"zarr": str(args.zarr.resolve()), "depth": depth_cameras}))
         (bundle / "manifest.json").write_text(json.dumps({
             "task": "replay_test", "entrypoint": "policy.py:load_policy",
             "observation_mode": "current_rgb", "robot_state_mode": "current",
             "observation_cameras": ["head", "wrist_1"], "execution_prefix": args.prefix,
-            "artifacts": {}}))
+            "observation_depth": depth_cameras, "artifacts": {}}))
         messages = []
         adapter = PixelPolicyAdapter(bundle, args.meta, log=messages.append)
         adapter.reset_policy()
@@ -104,11 +112,14 @@ def main():
             actions_hand = handle["right/actions_hand"][:]
             front = handle["observations/images/oakd_front_view/color"]
             wrist = handle["observations/images/oakd_wrist_view/color"]
+            depth_sources = {name: handle[f"observations/images/{rc.DEFAULT_CAMERAS[name]['source']}/depth"]
+                             for name in depth_cameras}
             for index in range(len(qpos_arm) + 1):
                 row = min(index, len(qpos_arm) - 1)
                 out = adapter.predict_action({
                     "qpos_arm": qpos_arm[row], "qpos_hand": qpos_hand[row],
-                    "images": {"head": front[row], "wrist_1": wrist[row]}})
+                    "images": {"head": front[row], "wrist_1": wrist[row]},
+                    "depth": {name: source[row] for name, source in depth_sources.items()}})
                 if out["terminal"] or index >= len(qpos_arm):
                     break  # with a prefix above 1 the last chunk runs past the recording
                 pose = out["actions_arm"][0].astype(np.float64)

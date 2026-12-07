@@ -13,7 +13,7 @@ One Franka arm with an ORCA dexterous hand. There is no second arm.
 | 7 | hand wrist joint, normalised over its range to [0, 1] |
 | 8:11 | end-effector position x, y, z in metres, in the robot base frame: +x forward from the base, +y to the robot's left, +z up |
 | 11:15 | end-effector orientation, unit quaternion wxyz |
-| 15 | hand closure, 0 open ... 1 closed. The recorded commands stay in about [0.4, 1]. |
+| 15 | hand closure, 0 open ... 1 closed. The recorded commands span the full range [0, 1]. |
 
 The adapter expands slots 7 and 15 into the 17 hand joint targets.
 `state` holds measured values, `action` the commanded targets of the same step

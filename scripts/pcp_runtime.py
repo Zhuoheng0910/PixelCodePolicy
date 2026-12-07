@@ -115,6 +115,16 @@ def prepare_image(image):
     return np.ascontiguousarray(image)
 
 
+def prepare_depth(depth):
+    """uint16 HW depth in millimetres at 320x240 (nearest-neighbour resize when needed; 0 = no reading)."""
+    depth = np.asarray(depth)
+    if depth.dtype != np.uint16 or depth.ndim != 2:
+        raise ValueError("Depth images must be uint16 HW arrays in millimetres")
+    if depth.shape != (IMAGE_SIZE[1], IMAGE_SIZE[0]):
+        depth = np.asarray(Image.fromarray(depth).resize(IMAGE_SIZE, Image.Resampling.NEAREST), dtype=np.uint16)
+    return np.ascontiguousarray(depth)
+
+
 def prepare_state(state):
     """Measured RAW16 state: [left xyz, left wxyz, left gripper, right xyz, right wxyz, right gripper].
 
@@ -135,13 +145,15 @@ def prepare_state(state):
 
 
 def make_observation(manifest, head_rgb, robot_state, views=None, first=False,
-                     action_index=None, timestamp=None):
+                     action_index=None, timestamp=None, depth=None):
     """Build the observation for one policy decision.
 
     ``views`` maps the camera names declared in ``manifest["observation_cameras"]``
-    (for example ``head``, ``wrist_1``) to images. ``first`` marks the first decision
-    of an episode, which also receives ``initial_state`` when the manifest asks for it.
-    ``action_index`` is the number of actions issued so far in the episode.
+    (for example ``head``, ``wrist_1``) to images. ``depth`` maps the camera names declared
+    in ``manifest["observation_depth"]`` to uint16 depth images in millimetres, aligned with
+    the RGB view of the same name. ``first`` marks the first decision of an episode, which
+    also receives ``initial_state`` when the manifest asks for it. ``action_index`` is the
+    number of actions issued so far in the episode.
     """
     state = prepare_state(robot_state)
     declared = manifest.get("observation_cameras")
@@ -153,12 +165,21 @@ def make_observation(manifest, head_rgb, robot_state, views=None, first=False,
         if missing:
             raise ValueError(f"Missing camera views {missing}; this policy declares {declared}")
         rgb_views = {name: prepare_image(views[name]) for name in declared}
+    depth_views = None
+    declared_depth = manifest.get("observation_depth")
+    if declared_depth:
+        depth = dict(depth or {})
+        missing = [name for name in declared_depth if name not in depth]
+        if missing:
+            raise ValueError(f"Missing depth views {missing}; this policy declares {declared_depth}")
+        depth_views = {name: prepare_depth(depth[name]) for name in declared_depth}
     mode = manifest.get("robot_state_mode", "bootstrap_only")
     return Observation(
         rgb=prepare_image(head_rgb),
         initial_state=state.copy() if first and manifest.get("initial_state", False) else None,
         robot_state=state.copy() if mode == "current" else None,
         rgb_views=rgb_views,
+        depth_views=depth_views,
         robot_state_mode=mode,
         action_index=action_index,
         timestamp=timestamp,

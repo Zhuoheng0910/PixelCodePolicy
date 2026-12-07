@@ -14,7 +14,9 @@ Run one decision on your own recorded observation:
 ``obs.npz`` holds ``state`` (16 values, RAW16 measured robot state with grippers
 in [0, 1]) and one uint8 HxWx3 RGB image per camera the policy declares, named
 ``head``, ``wrist_1``, ``wrist_2`` (ALOHA) or ``head``, ``left_wrist``,
-``right_wrist`` (YAM). The policy's manifest lists the cameras it uses.
+``right_wrist`` (YAM). The policy's manifest lists the cameras it uses. A policy that
+declares ``observation_depth`` also needs ``<camera>_depth`` (uint16 HxW, millimetres)
+for each of those cameras.
 """
 from __future__ import annotations
 
@@ -58,7 +60,8 @@ def recorded_state_guess(bundle_dir):
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("bundle", type=Path, help="policy directory (contains policy.py and manifest.json)")
-    parser.add_argument("--observation", type=Path, help="NPZ with 'state' and one image per declared camera")
+    parser.add_argument("--observation", type=Path,
+                        help="NPZ with 'state', one image per declared camera and '<camera>_depth' per declared depth")
     parser.add_argument("--decisions", type=int, default=3, help="number of policy decisions to run")
     parser.add_argument("--execute", type=int, default=16,
                         help="actions reported as issued after each decision (the task's execution prefix)")
@@ -73,15 +76,20 @@ def main():
                        task=manifest.get("task"), version=manifest.get("version"),
                        cameras=manifest.get("observation_cameras") or ["head"])
         cameras = manifest.get("observation_cameras") or ["head"]
+        depth_cameras = manifest.get("observation_depth") or []
+        summary["depth"] = depth_cameras
         if args.observation:
             data = np.load(args.observation, allow_pickle=False)
             state = data["state"]
             images = {name: data[name] for name in cameras}
+            depth = {name: data[f"{name}_depth"] for name in depth_cameras}
             summary["inputs"] = str(args.observation)
         else:
             state, source = recorded_state_guess(args.bundle)
             gray = np.full((rt.IMAGE_SIZE[1], rt.IMAGE_SIZE[0], 3), 128, dtype=np.uint8)
             images = {name: gray for name in cameras}
+            flat = np.full((rt.IMAGE_SIZE[1], rt.IMAGE_SIZE[0]), 800, dtype=np.uint16)  # a plane 0.8 m away
+            depth = {name: flat for name in depth_cameras}
             summary["inputs"] = f"synthetic gray images; state from {source}"
         policy.reset()
         issued = 0
@@ -89,7 +97,7 @@ def main():
         for decision in range(args.decisions):
             observation = rt.make_observation(manifest, images["head"], state, views=images,
                                               first=decision == 0, action_index=issued,
-                                              timestamp=float(decision))
+                                              timestamp=float(decision), depth=depth)
             started = time.perf_counter()
             chunk = rt.check_actions(policy.predict(observation, horizon=16))
             latencies.append(time.perf_counter() - started)
